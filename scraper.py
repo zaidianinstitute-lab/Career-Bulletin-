@@ -1,33 +1,43 @@
 import os, json, hashlib, time, datetime, html, re
+import xml.etree.ElementTree as ET
+from urllib.parse import urljoin, quote_plus
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
 import urllib3
 
 urllib3.disable_warnings()
 
+
+def gnews(query):
+    # Google News RSS works from any country (no geo-blocking). Only the last 2 days.
+    return ("https://news.google.com/rss/search?q=" + quote_plus(query + " when:2d")
+            + "&hl=en-IN&gl=IN&ceid=IN:en")
+
+
 # ---------- SOURCES: (name, url, group) ----------
-# URLs are first guesses. Check the daily health report and fix/replace any that show 0 links.
 SOURCES = [
-    ("SSC", "https://ssc.gov.in/", "Central"),
+    # Official sites that work from GitHub's servers
     ("UPSC", "https://upsc.gov.in/whats-new", "Central"),
     ("IBPS", "https://www.ibps.in/", "Central"),
-    ("RRB", "https://www.rrbcdg.gov.in/", "Central"),
-    ("Employment News", "https://www.employmentnews.gov.in/", "Central"),
     ("Kerala PSC", "https://www.keralapsc.gov.in/", "Kerala"),
     ("Kerala PSC Notifications", "https://www.keralapsc.gov.in/notifications", "Kerala"),
-    ("Kerala Employment", "https://employment.kerala.gov.in/", "Kerala"),
+    # News-feed fallbacks for sites that block foreign servers
+    ("SSC News", gnews("SSC recruitment notification exam"), "Central"),
+    ("RRB News", gnews("RRB railway recruitment notification"), "Central"),
+    ("Employment News", gnews('"Employment News" government jobs vacancy'), "Central"),
+    ("Kerala Jobs News", gnews("Kerala government jobs vacancy notification"), "Kerala"),
 ]
 
 KEYWORDS = [
     "notification", "recruitment", "vacanc", "exam", "result", "admit card",
     "answer key", "notice", "apply", "advt", "advertisement", "interview",
     "shortlist", "syllabus", "cutoff", "cut off", "rank list", "walk-in",
+    "hall ticket", "posts", "jobs",
 ]
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
-TG_CHAT = os.environ.get("TG_CHAT", "")          # e.g. @yourchannel
-ADMIN_CHAT = os.environ.get("ADMIN_CHAT", "")    # your personal chat id (for health report)
+TG_CHAT = os.environ.get("TG_CHAT", "")
+ADMIN_CHAT = os.environ.get("ADMIN_CHAT", "")
 BLOG_ID = os.environ.get("BLOGGER_BLOG_ID", "")
 G_ID = os.environ.get("G_CLIENT_ID", "")
 G_SECRET = os.environ.get("G_CLIENT_SECRET", "")
@@ -35,7 +45,9 @@ G_REFRESH = os.environ.get("G_REFRESH_TOKEN", "")
 
 STATE_FILE = "state.json"
 MAX_POSTS_PER_RUN = 8
+NEWS_MAX_PER_SOURCE_PER_RUN = 2   # keeps the channel from being flooded by news items
 HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"}
+TIMEOUT = (10, 25)
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
@@ -56,14 +68,23 @@ def save_state(s):
 
 def fetch(url):
     try:
-        r = requests.get(url, headers=HEADERS, timeout=30)
+        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
     except requests.exceptions.SSLError:
-        r = requests.get(url, headers=HEADERS, timeout=30, verify=False)
+        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT, verify=False)
     r.raise_for_status()
     return r.text
 
 
-def extract(name, url):
+def uid(link, title):
+    return hashlib.sha1((link + "|" + title).encode()).hexdigest()[:16]
+
+
+def news_uid(title):
+    norm = re.sub(r"[^a-z0-9]", "", title.lower())[:50]
+    return hashlib.sha1(("news|" + norm).encode()).hexdigest()[:16]
+
+
+def extract_html(url):
     soup = BeautifulSoup(fetch(url), "html.parser")
     items, seen_links = [], set()
     for a in soup.find_all("a", href=True):
@@ -77,12 +98,36 @@ def extract(name, url):
         if link in seen_links:
             continue
         seen_links.add(link)
-        items.append({"title": title[:200], "link": link})
+        items.append({"title": title[:200], "link": link, "id": uid(link, title[:200]), "news": False})
     return items
 
 
-def uid(link, title):
-    return hashlib.sha1((link + "|" + title).encode()).hexdigest()[:16]
+def extract_rss(url):
+    root = ET.fromstring(fetch(url))
+    items, seen_ids = [], set()
+    for item in root.iter("item"):
+        raw = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        if not raw or not link:
+            continue
+        title, outlet = raw, ""
+        if " - " in raw:
+            title, outlet = raw.rsplit(" - ", 1)
+        title = re.sub(r"\s+", " ", title).strip()
+        if len(title) < 15 or not any(k in title.lower() for k in KEYWORDS):
+            continue
+        nid = news_uid(title)
+        if nid in seen_ids:
+            continue
+        seen_ids.add(nid)
+        items.append({"title": title[:200], "link": link, "id": nid, "news": True, "outlet": outlet})
+        if len(items) >= 15:
+            break
+    return items
+
+
+def extract(url):
+    return extract_rss(url) if "news.google.com/rss" in url else extract_html(url)
 
 
 def tg_send(chat, text):
@@ -127,43 +172,49 @@ def main():
 
     for name, url, group in SOURCES:
         try:
-            items = extract(name, url)
+            items = extract(url)
             stats[name] = f"OK {len(items)} links"
         except Exception as e:
             stats[name] = f"FAIL {type(e).__name__}"
             continue
         if name not in state["seeded"]:
-            # first time: remember everything, don't flood the channel
             for it in items:
-                seen.add(uid(it["link"], it["title"]))
+                seen.add(it["id"])
             state["seeded"].append(name)
             continue
-        for it in items:
-            if uid(it["link"], it["title"]) not in seen:
-                it.update(source=name, group=group)
-                new_items.append(it)
+        fresh = [it for it in items if it["id"] not in seen]
+        if fresh and fresh[0]["news"]:
+            fresh = fresh[:NEWS_MAX_PER_SOURCE_PER_RUN]
+        for it in fresh:
+            it.update(source=name, group=group)
+            new_items.append(it)
 
     posted = 0
     for it in new_items[:MAX_POSTS_PER_RUN]:
         t, l = html.escape(it["title"]), it["link"]
-        msg = (f"\U0001F514 <b>{t}</b>\n\n\U0001F4CC {it['group']} | {html.escape(it['source'])}\n"
-               f"\U0001F517 <a href=\"{l}\">Official link</a>")
+        if it["news"]:
+            outlet = f" ({html.escape(it['outlet'])})" if it.get("outlet") else ""
+            msg = (f"\U0001F4F0 <b>{t}</b>\n\n\U0001F4CC {it['group']} | {html.escape(it['source'])}{outlet}\n"
+                   f"\U0001F517 <a href=\"{l}\">Read more</a>")
+            blog_body = (f"<p><b>{t}</b></p><p>Category: {it['group']}</p>"
+                         f"<p>Read the full report here: <a href=\"{l}\" rel=\"nofollow\">source link</a></p>"
+                         f"<p>Always verify details on the official website before applying.</p>")
+        else:
+            msg = (f"\U0001F514 <b>{t}</b>\n\n\U0001F4CC {it['group']} | {html.escape(it['source'])}\n"
+                   f"\U0001F517 <a href=\"{l}\">Official link</a>")
+            blog_body = (f"<p><b>{t}</b></p><p>Category: {it['group']} ({html.escape(it['source'])})</p>"
+                         f"<p>Check the official notice here: <a href=\"{l}\" rel=\"nofollow\">{l}</a></p>"
+                         f"<p>Always verify details on the official website before applying.</p>")
         ok = tg_send(TG_CHAT, msg)
         try:
-            blogger_post(
-                it["title"],
-                f"<p><b>{t}</b></p><p>Category: {it['group']} ({html.escape(it['source'])})</p>"
-                f"<p>Check the official notice here: <a href=\"{l}\" rel=\"nofollow\">{l}</a></p>"
-                f"<p>Always verify details on the official website before applying.</p>",
-            )
+            blogger_post(it["title"], blog_body)
         except Exception as e:
             stats["Blogger"] = f"FAIL {type(e).__name__}"
         if ok:
-            seen.add(uid(l, it["title"]))
+            seen.add(it["id"])
             posted += 1
         time.sleep(4)
 
-    # daily health report (after 8 AM IST, once per day)
     now = datetime.datetime.now(IST)
     today = now.strftime("%Y-%m-%d")
     if state.get("last_health") != today and now.hour >= 8:
