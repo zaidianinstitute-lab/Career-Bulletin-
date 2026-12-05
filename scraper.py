@@ -165,6 +165,60 @@ def blogger_post(title, content_html):
     return True
 
 
+EXPLAIN = [
+    (("admit card", "hall ticket"),
+     "Admit card released. Download it from the official website before the exam.",
+     "അഡ്മിറ്റ് കാർഡ് പ്രസിദ്ധീകരിച്ചു. പരീക്ഷയ്ക്ക് മുമ്പ് ഔദ്യോഗിക വെബ്സൈറ്റിൽ നിന്ന് ഡൗൺലോഡ് ചെയ്യുക."),
+    (("answer key",),
+     "Answer key published. Check your answers on the official website.",
+     "ഉത്തരസൂചിക (ആൻസർ കീ) പ്രസിദ്ധീകരിച്ചു. ഔദ്യോഗിക വെബ്സൈറ്റിൽ പരിശോധിക്കുക."),
+    (("date change", "postpone", "reschedul", "revised", "date extended", "extension"),
+     "A change in exam/schedule dates was announced. Check the new date in the official notice.",
+     "പരീക്ഷ/തീയതിയിൽ മാറ്റം പ്രഖ്യാപിച്ചു. പുതിയ തീയതി ഔദ്യോഗിക അറിയിപ്പിൽ പരിശോധിക്കുക."),
+    (("interview",),
+     "Interview schedule announced. Check the date and venue in the official notice.",
+     "ഇന്റർവ്യൂ ഷെഡ്യൂൾ പ്രഖ്യാപിച്ചു. തീയതിയും സ്ഥലവും ഔദ്യോഗിക അറിയിപ്പിൽ പരിശോധിക്കുക."),
+    (("result", "rank list", "shortlist", "cutoff", "cut off", "merit list"),
+     "Result / list published. Check your status on the official website.",
+     "ഫലം/ലിസ്റ്റ് പ്രസിദ്ധീകരിച്ചു. ഔദ്യോഗിക വെബ്സൈറ്റിൽ നിങ്ങളുടെ നില പരിശോധിക്കുക."),
+    (("syllabus",),
+     "Syllabus update published. Read the details in the official notice.",
+     "സിലബസ് സംബന്ധിച്ച അറിയിപ്പ് പ്രസിദ്ധീകരിച്ചു. വിശദാംശങ്ങൾ ഔദ്യോഗിക അറിയിപ്പിൽ വായിക്കുക."),
+    (("recruitment", "vacanc", "posts", "apply", "notification", "advt", "advertisement", "walk-in", "jobs"),
+     "New recruitment notification. Read the eligibility and last date, then apply on the official website.",
+     "പുതിയ നിയമന വിജ്ഞാപനം. യോഗ്യതയും അവസാന തീയതിയും വായിച്ച ശേഷം ഔദ്യോഗിക വെബ്സൈറ്റിൽ അപേക്ഷിക്കുക."),
+    (("exam",),
+     "Exam update. Check the details in the official notice.",
+     "പരീക്ഷ സംബന്ധിച്ച അറിയിപ്പ്. വിശദാംശങ്ങൾ ഔദ്യോഗിക അറിയിപ്പിൽ പരിശോധിക്കുക."),
+]
+DEFAULT_EXPLAIN = (
+    "New update. Open the link for details.",
+    "പുതിയ അറിയിപ്പ്. വിശദാംശങ്ങൾക്ക് ലിങ്ക് തുറക്കുക.",
+)
+
+
+def explain(title):
+    low = title.lower()
+    for keys, en, ml in EXPLAIN:
+        if any(k in low for k in keys):
+            return en, ml
+    return DEFAULT_EXPLAIN
+
+
+def ml_title(title):
+    # Free, unofficial translation endpoint. If it ever fails, posts still go out without it.
+    try:
+        r = requests.get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": "en", "tl": "ml", "dt": "t", "q": title},
+            headers=HEADERS, timeout=15,
+        )
+        r.raise_for_status()
+        return "".join(seg[0] for seg in r.json()[0] if seg and seg[0]).strip()
+    except Exception:
+        return ""
+
+
 def main():
     state = load_state()
     seen = set(state["seen"])
@@ -192,17 +246,26 @@ def main():
     posted = 0
     for it in new_items[:MAX_POSTS_PER_RUN]:
         t, l = html.escape(it["title"]), it["link"]
+        en, ml = explain(it["title"])
+        mlt = ml_title(it["title"])
+        mlt_line = f"<i>{html.escape(mlt)}</i>\n" if mlt else ""
+        expl = (f"📖 <b>English:</b> {en}\n"
+                f"📖 <b>മലയാളം:</b> {ml}")
+        blog_expl = (f"<p><b>English:</b> {en}</p><p><b>മലയാളം:</b> {ml}</p>"
+                     + (f"<p>{html.escape(mlt)}</p>" if mlt else ""))
         if it["news"]:
             outlet = f" ({html.escape(it['outlet'])})" if it.get("outlet") else ""
-            msg = (f"\U0001F4F0 <b>{t}</b>\n\n\U0001F4CC {it['group']} | {html.escape(it['source'])}{outlet}\n"
-                   f"\U0001F517 <a href=\"{l}\">Read more</a>")
-            blog_body = (f"<p><b>{t}</b></p><p>Category: {it['group']}</p>"
+            msg = (f"📰 <b>{t}</b>\n{mlt_line}\n{expl}\n\n"
+                   f"📌 {it['group']} | {html.escape(it['source'])}{outlet}\n"
+                   f"🔗 <a href=\"{l}\">Read more</a>")
+            blog_body = (f"<p><b>{t}</b></p>{blog_expl}<p>Category: {it['group']}</p>"
                          f"<p>Read the full report here: <a href=\"{l}\" rel=\"nofollow\">source link</a></p>"
                          f"<p>Always verify details on the official website before applying.</p>")
         else:
-            msg = (f"\U0001F514 <b>{t}</b>\n\n\U0001F4CC {it['group']} | {html.escape(it['source'])}\n"
-                   f"\U0001F517 <a href=\"{l}\">Official link</a>")
-            blog_body = (f"<p><b>{t}</b></p><p>Category: {it['group']} ({html.escape(it['source'])})</p>"
+            msg = (f"🔔 <b>{t}</b>\n{mlt_line}\n{expl}\n\n"
+                   f"📌 {it['group']} | {html.escape(it['source'])}\n"
+                   f"🔗 <a href=\"{l}\">Official link</a>")
+            blog_body = (f"<p><b>{t}</b></p>{blog_expl}<p>Category: {it['group']} ({html.escape(it['source'])})</p>"
                          f"<p>Check the official notice here: <a href=\"{l}\" rel=\"nofollow\">{l}</a></p>"
                          f"<p>Always verify details on the official website before applying.</p>")
         ok = tg_send(TG_CHAT, msg)
