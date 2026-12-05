@@ -1,4 +1,4 @@
-import os, json, hashlib, time, datetime, html, re
+import os, json, hashlib, time, datetime, html, re, subprocess
 import xml.etree.ElementTree as ET
 from urllib.parse import urljoin, quote_plus
 import requests
@@ -6,6 +6,11 @@ from bs4 import BeautifulSoup
 import urllib3
 
 urllib3.disable_warnings()
+
+try:
+    import poster
+except Exception:
+    poster = None
 
 
 def gnews(query):
@@ -42,6 +47,12 @@ BLOG_ID = os.environ.get("BLOGGER_BLOG_ID", "")
 G_ID = os.environ.get("G_CLIENT_ID", "")
 G_SECRET = os.environ.get("G_CLIENT_SECRET", "")
 G_REFRESH = os.environ.get("G_REFRESH_TOKEN", "")
+IG_TOKEN = os.environ.get("IG_TOKEN", "")
+IG_USER_ID = os.environ.get("IG_USER_ID", "")
+IG_TEST = os.environ.get("IG_TEST", "").lower() == "true"
+IG_API = "v25.0"
+IG_MAX_PER_DAY = 4
+REPO = os.environ.get("GITHUB_REPOSITORY", "")
 
 STATE_FILE = "state.json"
 MAX_POSTS_PER_RUN = 8
@@ -219,7 +230,80 @@ def ml_title(title):
         return ""
 
 
+def git(*args):
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed: {(r.stderr or r.stdout)[:200]}")
+
+
+def wait_for_url(url, tries=18):
+    for _ in range(tries):
+        try:
+            r = requests.get(url, timeout=15)
+            if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
+                return
+        except Exception:
+            pass
+        time.sleep(5)
+    raise RuntimeError("poster image not reachable yet: " + url)
+
+
+def ig_publish(image_url, caption):
+    base = f"https://graph.facebook.com/{IG_API}/{IG_USER_ID}"
+    h = {"Authorization": f"Bearer {IG_TOKEN}"}
+    r = requests.post(base + "/media", headers=h,
+                      json={"image_url": image_url, "caption": caption}, timeout=60)
+    if not r.ok:
+        raise RuntimeError(f"create container {r.status_code}: {r.text[:300]}")
+    cid = r.json()["id"]
+    for _ in range(12):
+        s = requests.get(f"https://graph.facebook.com/{IG_API}/{cid}", headers=h,
+                         params={"fields": "status_code"}, timeout=30)
+        code = s.json().get("status_code") if s.ok else None
+        if code == "FINISHED":
+            break
+        if code in ("ERROR", "EXPIRED"):
+            raise RuntimeError("container status " + code)
+        time.sleep(5)
+    p = requests.post(base + "/media_publish", headers=h, json={"creation_id": cid}, timeout=60)
+    if not p.ok:
+        raise RuntimeError(f"publish {p.status_code}: {p.text[:300]}")
+    return p.json().get("id")
+
+
+def publish_poster(it, caption):
+    os.makedirs("posters", exist_ok=True)
+    path = f"posters/{it['id']}.jpg"
+    poster.make_poster(it["title"], it["group"], it["source"], path)
+    git("config", "user.name", "alert-bot")
+    git("config", "user.email", "bot@users.noreply.github.com")
+    git("add", path)
+    git("commit", "-m", "add poster")
+    git("pull", "--rebase", "--autostash")
+    git("push")
+    url = f"https://raw.githubusercontent.com/{REPO}/main/{path}"
+    wait_for_url(url)
+    return ig_publish(url, caption)
+
+
+def run_ig_test():
+    title = "MANIT Recruitment of various Group 'B' & 'C' Non-Teaching Positions Registration From 13-Nov-2026"
+    it = {"title": title, "group": "Central", "source": "MANIT",
+          "id": "test-" + datetime.datetime.now(IST).strftime("%Y%m%d%H%M")}
+    try:
+        en, ml = explain(title)
+        media_id = publish_poster(it, poster.build_caption(title, en, ml, "Central"))
+        msg = f"\u2705 Instagram test post published (id {media_id}). You can delete it from Instagram if you like."
+    except Exception as e:
+        msg = "\u274C Instagram test FAILED: " + html.escape(str(e)[:500])
+    print(msg)
+    tg_send(ADMIN_CHAT, msg)
+
+
 def main():
+    if IG_TEST:
+        run_ig_test()
+        return
     state = load_state()
     seen = set(state["seen"])
     stats, new_items = {}, []
@@ -244,6 +328,7 @@ def main():
             new_items.append(it)
 
     posted = 0
+    posted_items = []
     for it in new_items[:MAX_POSTS_PER_RUN]:
         t, l = html.escape(it["title"]), it["link"]
         en, ml = explain(it["title"])
@@ -276,7 +361,29 @@ def main():
         if ok:
             seen.add(it["id"])
             posted += 1
+            posted_items.append(it)
         time.sleep(4)
+
+    # Instagram: at most one official (non-news) notice per run, capped per day
+    if IG_TOKEN and IG_USER_ID and poster:
+        today_ig = datetime.datetime.now(IST).strftime("%Y-%m-%d")
+        if state.get("ig_day") != today_ig:
+            state["ig_day"], state["ig_count"] = today_ig, 0
+        candidates = [x for x in posted_items if not x["news"]]
+        if candidates and state["ig_count"] < IG_MAX_PER_DAY:
+            it = candidates[0]
+            try:
+                en, ml = explain(it["title"])
+                publish_poster(it, poster.build_caption(it["title"], en, ml, it["group"]))
+                state["ig_count"] += 1
+                stats["Instagram"] = "OK posted 1"
+            except Exception as e:
+                stats["Instagram"] = f"FAIL {type(e).__name__}"
+                if state.get("ig_err_day") != today_ig:
+                    state["ig_err_day"] = today_ig
+                    tg_send(ADMIN_CHAT, "Instagram error: " + html.escape(str(e)[:400]))
+        else:
+            stats["Instagram"] = f"idle ({state['ig_count']}/{IG_MAX_PER_DAY} today)"
 
     now = datetime.datetime.now(IST)
     today = now.strftime("%Y-%m-%d")
@@ -294,4 +401,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
+        
